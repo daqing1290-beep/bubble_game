@@ -275,14 +275,34 @@ class BubbleGameAI:
                 
                 finger_tips = [4, 8, 12, 16, 20]
                 img = self.hand_detector.findHands(frame, draw=True)[1]
-                fingers = self.hand_detector.fingersUp(hand)
                 
-                for i, tip_id in enumerate(finger_tips):
-                    if fingers[i]:
-                        x, y = lmList[tip_id][0], lmList[tip_id][1]
-                        finger_positions.append((x, y))
-                        cv2.circle(frame, (x, y), 15, (0, 255, 0), -1)
-                        cv2.circle(frame, (x, y), 20, (0, 255, 0), 2)
+                try:
+                    fingers = self.hand_detector.fingersUp(hand)
+                    
+                    # 确保fingers列表长度足够
+                    if fingers and len(fingers) >= 5:
+                        for i, tip_id in enumerate(finger_tips):
+                            if i < len(fingers) and fingers[i]:
+                                x, y = lmList[tip_id][0], lmList[tip_id][1]
+                                finger_positions.append((x, y))
+                                cv2.circle(frame, (x, y), 15, (0, 255, 0), -1)
+                                cv2.circle(frame, (x, y), 20, (0, 255, 0), 2)
+                    else:
+                        # 如果fingersUp失败，使用所有手指尖
+                        for tip_id in finger_tips:
+                            if tip_id < len(lmList):
+                                x, y = lmList[tip_id][0], lmList[tip_id][1]
+                                finger_positions.append((x, y))
+                                cv2.circle(frame, (x, y), 15, (0, 255, 0), -1)
+                                cv2.circle(frame, (x, y), 20, (0, 255, 0), 2)
+                except Exception as e:
+                    # 如果出错，使用所有手指尖
+                    for tip_id in finger_tips:
+                        if tip_id < len(lmList):
+                            x, y = lmList[tip_id][0], lmList[tip_id][1]
+                            finger_positions.append((x, y))
+                            cv2.circle(frame, (x, y), 15, (0, 255, 0), -1)
+                            cv2.circle(frame, (x, y), 20, (0, 255, 0), 2)
                 
                 cv2.putText(frame, f"{handType}", 
                            (bbox[0], bbox[1] - 10),
@@ -462,7 +482,7 @@ def main():
     import sys
     
     # IP摄像头配置
-    ip_camera_base = "http://192.168.0.101:8080"
+    ip_camera_base = "http://192.168.0.100:8080"
     
     possible_endpoints = [
         f"{ip_camera_base}/shot.jpg",

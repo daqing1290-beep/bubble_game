@@ -439,7 +439,7 @@ def main():
     import sys
     
     # IP摄像头配置
-    ip_camera_base = "http://192.168.0.101:8080"
+    ip_camera_base = "http://192.168.0.100:8080"
     
     # 常见的IP摄像头端点
     possible_endpoints = [
@@ -466,7 +466,7 @@ def main():
     
     if ip_camera_url is None:
         print("\n无法连接到IP摄像头，请检查：")
-        print("1. IP地址和端口是否正确 (192.168.0.101:8080)")
+        print("1. IP地址和端口是否正确 (192.168.0.100:8080)")
         print("2. 手机/摄像头是否在同一网络")
         print("3. IP Webcam应用是否正在运行")
         sys.exit(1)
