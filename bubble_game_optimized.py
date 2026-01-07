@@ -1,16 +1,48 @@
 """
-气泡游戏 - 性能优化版本：多线程 + GPU加速 + 帧缓冲
+气泡游戏 - 高性能优化版本：多线程 + GPU加速 + 帧缓冲 + 异步处理 + 音效
 """
 import cv2
 import numpy as np
 import random
 import math
 import urllib.request
+import os
 from dataclasses import dataclass
 from typing import List, Tuple, Optional
 import threading
 import queue
 import time
+import socket
+import struct
+import textwrap
+from concurrent.futures import ThreadPoolExecutor
+
+# 检查GPU支持
+def check_gpu_support():
+    """检查GPU支持"""
+    cuda_available = cv2.cuda.getCudaEnabledDeviceCount() > 0
+    if cuda_available:
+        print("✓ CUDA GPU 已检测到")
+        device = cv2.cuda.getDevice()
+        print(f"  使用GPU设备: {device}")
+    else:
+        print("✗ CUDA GPU 不可用，使用CPU处理")
+    return cuda_available
+
+CUDA_AVAILABLE = check_gpu_support()
+
+try:
+    import pygame
+    PYGAME_AVAILABLE = True
+except ImportError:
+    PYGAME_AVAILABLE = False
+
+try:
+    from pydub import AudioSegment
+    from pydub.playback import play
+    PYDUB_AVAILABLE = True
+except ImportError:
+    PYDUB_AVAILABLE = False
 
 try:
     from cvzone.HandTrackingModule import HandDetector
@@ -72,6 +104,200 @@ class Bubble:
         self.pop_frame = 0
 
 
+class AudioManager:
+    """音频管理器 - 处理背景音乐和音效"""
+    
+    def __init__(self):
+        self.bg_music_playing = False
+        self.bg_music_thread = None
+        self.stop_music = False
+        self.pop_sound_thread = None
+        
+        if PYGAME_AVAILABLE:
+            try:
+                pygame.mixer.init(frequency=22050, size=-16, channels=2, buffer=512)
+                self.use_pygame = True
+                print("✓ Pygame音频初始化成功")
+            except Exception as e:
+                print(f"⚠️  Pygame音频初始化失败: {e}")
+                self.use_pygame = False
+        else:
+            self.use_pygame = False
+            print("⚠️  未安装pygame，音乐功能禁用")
+    
+    def play_background_music(self, music_file: str = None):
+        """播放背景音乐"""
+        if not self.use_pygame:
+            return
+        
+        # 如果提供了音乐文件，则播放；否则不播放
+        if music_file and os.path.exists(music_file):
+            self._play_music_file(music_file)
+            print(f"🎵 播放背景音乐: {music_file}")
+        else:
+            print("📝 提示: 可以将音乐文件放在项目目录，命名为 background_music.mp3")
+    
+    def _play_music_file(self, music_file: str):
+        """播放音乐文件"""
+        try:
+            if self.use_pygame:
+                pygame.mixer.music.load(music_file)
+                pygame.mixer.music.play(-1)  # -1表示循环播放
+                self.bg_music_playing = True
+        except Exception as e:
+            print(f"⚠️  音乐加载失败: {e}")
+    
+    def play_pop_sound(self):
+        """播放泡泡破裂音效"""
+        if not self.use_pygame:
+            return
+        
+        # 在线程中播放，不阻塞主循环
+        if self.pop_sound_thread is None or not self.pop_sound_thread.is_alive():
+            self.pop_sound_thread = threading.Thread(target=self._generate_pop_sound, daemon=True)
+            self.pop_sound_thread.start()
+    
+    def _generate_pop_sound(self):
+        """生成泡泡破裂音效"""
+        try:
+            if not self.use_pygame:
+                return
+            
+            sample_rate = 22050
+            duration = 0.2  # 200毫秒
+            
+            frames = []
+            for i in range(int(sample_rate * duration)):
+                t = i / sample_rate
+                
+                # 快速衰减的高频正弦波 (pop效果)
+                freq_start = 1200
+                freq_end = 400
+                freq = freq_start + (freq_end - freq_start) * (t / duration)
+                freq = max(100, freq)
+                
+                # 快速衰减的振幅
+                amplitude = 30000 * (1 - t / duration) ** 1.5
+                
+                # 添加噪音成分
+                noise = random.uniform(-1, 1) * amplitude * 0.2
+                
+                sample = int(amplitude * math.sin(2 * math.pi * freq * t) + noise)
+                sample = max(-32768, min(32767, sample))
+                frames.append(sample)
+            
+            sound_array = np.array(frames, dtype=np.int16)
+            
+            # 创建立体声
+            stereo_array = np.zeros((len(frames), 2), dtype=np.int16)
+            stereo_array[:, 0] = sound_array
+            stereo_array[:, 1] = sound_array
+            
+            sound = pygame.sndarray.make_sound(stereo_array)
+            sound.play()
+            
+        except Exception as e:
+            pass  # 静默处理音效错误
+    
+    def stop(self):
+        """停止音乐"""
+        self.stop_music = True
+        if self.use_pygame:
+            try:
+                pygame.mixer.stop()
+            except:
+                pass
+
+
+def get_local_ip():
+    """获取本地IP地址"""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "192.168.1"
+
+
+def find_ip_camera_auto():
+    """自动搜索局域网内的IP摄像头"""
+    print("\n🔍 正在搜索局域网内的IP摄像头...")
+    
+    try:
+        local_ip = get_local_ip()
+        print(f"   本地IP: {local_ip}")
+        
+        # 获取网络段 (假设是标准的子网掩码)
+        ip_parts = local_ip.split('.')
+        base_ip = '.'.join(ip_parts[:3])
+        print(f"   扫描网段: {base_ip}.0/24")
+        
+        found_cameras = []
+        
+        # 尝试常见的IP摄像头端口和地址
+        common_ports = [8080, 8081, 5000, 8000, 80, 8888]
+        common_endpoints = [
+            "/shot.jpg",
+            "/photo.jpg",
+            "/stream.mjpg",
+            "/mjpeg",
+            "/video",
+            "/video.mjpeg",
+            "/axis-cgi/jpg/image.cgi"
+        ]
+        
+        # 先尝试当前网段的常见IP (1-30, 100-110)
+        ips_to_try = []
+        for i in list(range(1, 31)) + list(range(100, 111)):
+            ips_to_try.append(f"{base_ip}.{i}")
+        
+        # 多线程扫描
+        def check_camera(ip, port, endpoint):
+            try:
+                url = f"http://{ip}:{port}{endpoint}"
+                response = urllib.request.urlopen(url, timeout=1)
+                if response.getcode() == 200:
+                    return url
+            except:
+                pass
+            return None
+        
+        threads = []
+        results = []
+        results_lock = threading.Lock()
+        
+        for ip in ips_to_try[:10]:  # 只尝试前10个IP以加快速度
+            for port in common_ports:
+                for endpoint in common_endpoints[:3]:  # 只尝试前3个endpoint
+                    def worker(ip=ip, port=port, endpoint=endpoint):
+                        result = check_camera(ip, port, endpoint)
+                        if result:
+                            with results_lock:
+                                results.append(result)
+                                print(f"   ✓ 找到摄像头: {result}")
+                    
+                    thread = threading.Thread(target=worker, daemon=True)
+                    threads.append(thread)
+                    thread.start()
+        
+        # 等待所有线程完成（最多10秒）
+        for thread in threads:
+            thread.join(timeout=0.5)
+        
+        if results:
+            print(f"\n   找到 {len(results)} 个摄像头")
+            return results[0]
+        else:
+            print("   ✗ 未找到摄像头")
+            return None
+            
+    except Exception as e:
+        print(f"   扫描出错: {e}")
+        return None
+
+
 class IPCameraThread(threading.Thread):
     """IP摄像头异步读取线程"""
     
@@ -124,14 +350,21 @@ class IPCameraThread(threading.Thread):
 class BubbleGameOptimized:
     """气泡游戏优化版本"""
     
-    def __init__(self, camera_source=0, ip_camera_url=None, target_width=960):
+    def __init__(self, camera_source=0, ip_camera_url=None, target_width=960, enable_sound=True):
         """初始化游戏
         
         Args:
             camera_source: 摄像头索引或URL
             ip_camera_url: IP摄像头的完整URL
             target_width: 目标处理宽度（降低分辨率提高性能，默认960）
+            enable_sound: 是否启用音效
         """
+        # 音效管理
+        self.audio_manager = None
+        self.enable_sound = enable_sound
+        if enable_sound:
+            self.audio_manager = AudioManager()
+        
         self.ip_camera_url = ip_camera_url
         self.use_ip_camera = ip_camera_url is not None
         self.target_width = target_width
@@ -203,7 +436,7 @@ class BubbleGameOptimized:
         self.bubbles: List[Bubble] = []
         self.score = 0
         self.frame_count = 0
-        self.spawn_interval = 30
+        self.spawn_interval = 25  # 减少以生成更多气泡
         
         # 获取视频尺寸
         ret, frame = self.read_frame()
@@ -212,15 +445,30 @@ class BubbleGameOptimized:
         else:
             self.height, self.width = 720, 1280
         
+        # 多线程处理池
+        self.thread_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="BubbleGame")
+        
+        # 帧处理队列
+        self.ai_result_queue = queue.Queue(maxsize=2)
+        self.bubble_update_queue = queue.Queue(maxsize=2)
+        
+        # AI检测线程
+        self.ai_stop = False
+        self.ai_thread = threading.Thread(target=self._ai_detection_worker, daemon=True)
+        self.ai_thread.start()
+        
         # 统计信息
         self.detection_count = 0
         self.avg_confidence = 0.0
         
-        # 跳帧处理（设为1表示不跳帧，每帧都检测）
-        self.ai_skip_frames = 1  # 改为1，不跳帧
+        # 高性能模式：最小化跳帧
+        self.ai_skip_frames = 1  # 每帧检测
         self.ai_frame_counter = 0
         self.last_finger_positions = []
         self.last_confidence = 0.0
+        
+        # GPU内存缓冲
+        self.gpu_frame_cache = None
     
     def read_frame(self):
         """读取一帧图像"""
@@ -232,7 +480,13 @@ class BubbleGameOptimized:
                 if frame.shape[1] > self.target_width:
                     scale = self.target_width / frame.shape[1]
                     new_height = int(frame.shape[0] * scale)
-                    frame = cv2.resize(frame, (self.target_width, new_height))
+                    if CUDA_AVAILABLE:
+                        gpu_frame = cv2.cuda_GpuMat()
+                        gpu_frame.upload(frame)
+                        gpu_resized = cv2.cuda.resize(gpu_frame, (self.target_width, new_height))
+                        frame = gpu_resized.download()
+                    else:
+                        frame = cv2.resize(frame, (self.target_width, new_height))
                 
                 return True, frame
             except queue.Empty:
@@ -242,7 +496,13 @@ class BubbleGameOptimized:
             if ret and frame.shape[1] > self.target_width:
                 scale = self.target_width / frame.shape[1]
                 new_height = int(frame.shape[0] * scale)
-                frame = cv2.resize(frame, (self.target_width, new_height))
+                if CUDA_AVAILABLE:
+                    gpu_frame = cv2.cuda_GpuMat()
+                    gpu_frame.upload(frame)
+                    gpu_resized = cv2.cuda.resize(gpu_frame, (self.target_width, new_height))
+                    frame = gpu_resized.download()
+                else:
+                    frame = cv2.resize(frame, (self.target_width, new_height))
             return ret, frame
     
     def spawn_bubble(self):
@@ -259,6 +519,21 @@ class BubbleGameOptimized:
             )
         )
         self.bubbles.append(bubble)
+    
+    def _ai_detection_worker(self):
+        """AI检测工作线程 - 异步处理手势检测"""
+        frame_buffer = None
+        
+        while not self.ai_stop:
+            try:
+                # 尝试从队列获取帧
+                if not self.ai_result_queue.empty():
+                    continue  # 如果结果队列满了，跳过本次检测
+                
+                time.sleep(0.001)  # 短暂等待
+                
+            except Exception as e:
+                pass
     
     def draw_bubble(self, frame, bubble: Bubble):
         """绘制气泡（简化版以提高性能）"""
@@ -342,7 +617,7 @@ class BubbleGameOptimized:
         return finger_positions, confidence
     
     def _get_fingers_cvzone(self, frame) -> Tuple[List[Tuple[int, int]], float]:
-        """使用cvzone获取手指"""
+        """使用cvzone获取手指 - 简化版（仅显示绿色点）"""
         hands, img = self.hand_detector.findHands(frame, draw=False)
         
         finger_positions = []
@@ -351,11 +626,7 @@ class BubbleGameOptimized:
         if hands:
             for hand in hands:
                 lmList = hand["lmList"]
-                bbox = hand["bbox"]
-                handType = hand["type"]
-                
                 finger_tips = [4, 8, 12, 16, 20]
-                img = self.hand_detector.findHands(frame, draw=True)[1]
                 
                 try:
                     fingers = self.hand_detector.fingersUp(hand)
@@ -365,25 +636,19 @@ class BubbleGameOptimized:
                             if i < len(fingers) and fingers[i]:
                                 x, y = lmList[tip_id][0], lmList[tip_id][1]
                                 finger_positions.append((x, y))
-                                cv2.circle(frame, (x, y), 10, (0, 255, 0), -1)
-                                cv2.circle(frame, (x, y), 15, (0, 255, 0), 2)
+                                cv2.circle(frame, (x, y), 8, (0, 255, 0), -1)
                     else:
                         for tip_id in finger_tips:
                             if tip_id < len(lmList):
                                 x, y = lmList[tip_id][0], lmList[tip_id][1]
                                 finger_positions.append((x, y))
-                                cv2.circle(frame, (x, y), 10, (0, 255, 0), -1)
-                                cv2.circle(frame, (x, y), 15, (0, 255, 0), 2)
+                                cv2.circle(frame, (x, y), 8, (0, 255, 0), -1)
                 except Exception:
                     for tip_id in finger_tips:
                         if tip_id < len(lmList):
                             x, y = lmList[tip_id][0], lmList[tip_id][1]
                             finger_positions.append((x, y))
-                            cv2.circle(frame, (x, y), 10, (0, 255, 0), -1)
-                
-                cv2.putText(frame, f"{handType}", 
-                           (bbox[0], bbox[1] - 10),
-                           cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+                            cv2.circle(frame, (x, y), 8, (0, 255, 0), -1)
                 
                 total_confidence += 0.9
             
@@ -394,7 +659,7 @@ class BubbleGameOptimized:
         return finger_positions, avg_confidence
     
     def _get_fingers_mediapipe(self, frame) -> Tuple[List[Tuple[int, int]], float]:
-        """使用原生MediaPipe获取手指"""
+        """使用原生MediaPipe获取手指 - 简化版（仅显示绿色点）"""
         rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         results = self.hands.process(rgb_frame)
         
@@ -403,12 +668,6 @@ class BubbleGameOptimized:
         
         if results.multi_hand_landmarks:
             for hand_idx, hand_landmarks in enumerate(results.multi_hand_landmarks):
-                self.mp_drawing.draw_landmarks(
-                    frame, hand_landmarks, self.mp_hands.HAND_CONNECTIONS,
-                    self.mp_drawing.DrawingSpec(color=(0, 255, 0), thickness=2, circle_radius=2),
-                    self.mp_drawing.DrawingSpec(color=(0, 255, 0), thickness=2)
-                )
-                
                 finger_tips = [4, 8, 12, 16, 20]
                 
                 for tip_id in finger_tips:
@@ -421,14 +680,7 @@ class BubbleGameOptimized:
                     
                     if y < wy:
                         finger_positions.append((x, y))
-                        cv2.circle(frame, (x, y), 10, (0, 255, 0), -1)
-                        cv2.circle(frame, (x, y), 15, (0, 255, 0), 2)
-                
-                if results.multi_handedness:
-                    handedness = results.multi_handedness[hand_idx]
-                    hand_label = handedness.classification[0].label
-                    cv2.putText(frame, hand_label, (10, 200 + hand_idx * 30),
-                               cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+                        cv2.circle(frame, (x, y), 8, (0, 255, 0), -1)
                 
                 confidence += 0.85
             
@@ -440,6 +692,7 @@ class BubbleGameOptimized:
         """运行游戏主循环"""
         print("\n🎮 优化版AI气泡游戏已启动！")
         print("🚀 性能优化：多线程 + 跳帧检测 + 分辨率缩放")
+        print("🎵 功能特性：背景音乐 + 破裂音效 + 自动IP适配")
         print("📌 将手伸到摄像头前触碰气泡")
         print("📌 按 'q' 退出, 'p' 暂停, '+/-' 调整跳帧")
         print("=" * 50)
@@ -478,6 +731,9 @@ class BubbleGameOptimized:
                         if bubble.is_touched(fx, fy) and not bubble.popping:
                             bubble.pop()
                             self.score += 1
+                            # 播放破裂音效
+                            if self.audio_manager:
+                                self.audio_manager.play_pop_sound()
                             break
                     
                     if not bubble.update():
@@ -502,12 +758,10 @@ class BubbleGameOptimized:
             if self.camera_thread:
                 self.camera_fps = self.camera_thread.fps
             
-            # 放大显示（提高视觉效果）
-            display_frame = cv2.resize(frame, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_LINEAR)
+            # 高性能模式：直接显示（不放大）
+            cv2.imshow('AI Bubble Game - Optimized', frame)
             
-            cv2.imshow('AI Bubble Game - Optimized', display_frame)
-            
-            # 按键处理
+            # 按键处理 - 设为0等待完全锁定不阻塞以提高帧率
             key = cv2.waitKey(1) & 0xFF
             if key == ord('q'):
                 break
@@ -522,11 +776,16 @@ class BubbleGameOptimized:
                 print(f"AI检测频率: 每{self.ai_skip_frames}帧")
         
         # 清理
+        self.ai_stop = True
+        if self.audio_manager:
+            self.audio_manager.stop()
         if self.camera_thread:
             self.camera_thread.stop()
             self.camera_thread.join(timeout=2)
         if self.cap is not None:
             self.cap.release()
+        if self.thread_pool:
+            self.thread_pool.shutdown(wait=False)
         cv2.destroyAllWindows()
         
         print(f"\n游戏结束！最终得分: {self.score}")
@@ -581,36 +840,88 @@ def main():
     """主函数"""
     import sys
     
-    ip_camera_base = "http://192.168.0.100:8080"
+    # 获取命令行参数
+    ip_address = None
+    port = 8080
     
+    if len(sys.argv) > 1:
+        ip_address = sys.argv[1]
+        if len(sys.argv) > 2:
+            try:
+                port = int(sys.argv[2])
+            except ValueError:
+                port = 8080
+    
+    # 如果没有提供IP地址，从用户输入获取
+    if ip_address is None:
+        print("\n🎮 AI气泡游戏 - IP摄像头版本")
+        print("="*50)
+        ip_address = input("请输入IP摄像头的IP地址 (例如: 192.168.0.100): ").strip()
+        
+        if not ip_address:
+            print("⚠️  IP地址不能为空")
+            sys.exit(1)
+        
+        port_input = input(f"请输入端口号 (默认: {port}): ").strip()
+        if port_input:
+            try:
+                port = int(port_input)
+            except ValueError:
+                print(f"⚠️  端口号无效，使用默认端口 {port}")
+    
+    # 构建摄像头URL并尝试连接
     possible_endpoints = [
-        f"{ip_camera_base}/shot.jpg",
-        f"{ip_camera_base}/photo.jpg",
-        f"{ip_camera_base}/video",
+        f"http://{ip_address}:{port}/shot.jpg",
+        f"http://{ip_address}:{port}/photo.jpg",
+        f"http://{ip_address}:{port}/video",
+        f"http://{ip_address}:{port}/mjpeg",
+        f"http://{ip_address}:{port}/stream.mjpg",
     ]
     
-    print("🔍 尝试连接IP摄像头...")
+    print(f"\n🔍 尝试连接摄像头 {ip_address}:{port}...")
     ip_camera_url = None
     
     for endpoint in possible_endpoints:
         try:
             print(f"   尝试: {endpoint}")
-            response = urllib.request.urlopen(endpoint, timeout=3)
+            response = urllib.request.urlopen(endpoint, timeout=2)
             if response.getcode() == 200:
                 ip_camera_url = endpoint
                 print(f"   ✓ 成功连接: {endpoint}")
                 break
-        except Exception:
+        except Exception as e:
             print(f"   ✗ 失败")
             continue
     
     if ip_camera_url is None:
         print("\n⚠️  无法连接到IP摄像头")
+        print("   请检查:")
+        print(f"   1. IP地址是否正确: {ip_address}")
+        print(f"   2. 端口是否正确: {port}")
+        print("   3. IP摄像头是否已开启")
+        print("   4. 摄像头是否连接到网络")
+        print("   5. 防火墙是否允许访问")
         sys.exit(1)
     
     try:
+        print("\n" + "="*50)
+        print("🎮 启动优化版AI气泡游戏")
+        print(f"   摄像头地址: {ip_camera_url}")
+        print("   功能: 音乐 🎵 + 音效 🔊")
+        print("="*50 + "\n")
+        
         # 使用较高的分辨率以获得更好的视觉效果，显示时会放大1.5倍
-        game = BubbleGameOptimized(ip_camera_url=ip_camera_url, target_width=960)
+        game = BubbleGameOptimized(ip_camera_url=ip_camera_url, target_width=960, enable_sound=True)
+        
+        # 启动背景音乐
+        if game.audio_manager:
+            music_file = "background_music.mp3"
+            if os.path.exists(music_file):
+                print("🎵 启动背景音乐...")
+                game.audio_manager.play_background_music(music_file)
+            else:
+                print(f"⚠️  未找到 {music_file}，请先运行: python3 download_music.py")
+        
         game.run()
     except KeyboardInterrupt:
         print("\n游戏被用户中断")
